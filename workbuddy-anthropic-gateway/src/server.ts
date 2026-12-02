@@ -206,9 +206,25 @@ function describeSkipped(): string {
   return (
     " 跳过的文件：" +
     pool.skipped.map((s) => `\n  - ${s.path} → ${s.reason}`).join("") +
-    "\n提示：桌面端 5.6.0+ 会把令牌写成 $wbEncrypted 加密包装，读不了属正常。" +
-    "用 xdpool 插件的「添加账号」扫码登录，或让 workbuddy-switch 同步一次，会生成明文的 workbuddy-pool-*.info。"
+    "\n提示：桌面端 5.6.0+ 会把令牌写成 $wbEncrypted 加密信封。" +
+    "在 config.json 配 accounts.atRestKeys（python scripts/extract-at-rest-key.py 可捞出 build key）就能直接解，" +
+    "或用 xdpool 插件的「添加账号」扫码、让 workbuddy-switch 同步一次，生成明文的 workbuddy-pool-*.info。"
   );
+}
+
+/** 401/403 时把「这份凭据来自哪个文件、还有哪些文件被跳过」一并告诉调用方。
+ * 典型坑：加密凭据被跳过 → 网关退回一份旧的明文凭据 → 上游回 401，
+ * 但看上去像是网关自己的 API key 无效。 */
+function credentialHint(cred: { sourcePath: string }): string {
+  const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
+  let hint = `\n本次使用的凭据：${base(cred.sourcePath)}`;
+  if (pool.skipped.length > 0) {
+    hint +=
+      `\n另有 ${pool.skipped.length} 个凭据文件被跳过：` +
+      pool.skipped.map((s) => `${base(s.path)}（${s.reason}）`).join("、") +
+      `\n加密文件被跳过时网关会退回旧凭据，去配 accounts.atRestKeys 再重启即可。`;
+  }
+  return hint;
 }
 
 async function serveSuccess(
@@ -371,14 +387,17 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse, raw: st
       sendError(
         res,
         401,
-        `账号「${pool.label(cred)}」登录态已失效且刷新失败。请在 WorkBuddy 桌面端重新登录，或用 xdpool 插件扫码添加账号。`,
+        `账号「${pool.label(cred)}」登录态已失效且刷新失败。请在 WorkBuddy 桌面端重新登录，或用 xdpool 插件扫码添加账号。` +
+          credentialHint(cred),
       );
       return;
     }
 
     if (!cfg.modelFallback || !FALLBACK_STATUSES.has(result.status)) {
       log(`   ${model} 失败 HTTP ${result.status}，放弃`);
-      sendError(res, clientStatus(result.status), lastMessage);
+      const detail =
+        result.status === 401 || result.status === 403 ? `${lastMessage}${credentialHint(cred)}` : lastMessage;
+      sendError(res, clientStatus(result.status), detail);
       return;
     }
 
